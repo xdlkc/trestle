@@ -364,3 +364,44 @@ fn m3_daemon_multi_workspace_isolation_and_instance_id_guard() {
         .unwrap();
     assert_eq!(good_stop_b.status.code(), Some(0));
 }
+
+#[test]
+fn m3_snapshot_and_unicode_csv_share_one_refresh_generation() {
+    let tmp = TempDir::new().unwrap();
+    let ws = setup_ws(&tmp, "ws-refresh");
+    create_task(
+        &ws,
+        CreateTaskOpts {
+            task_id: "T-1",
+            title: "ÉTÉ",
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let handle = start_dashboard_background(&ws, 0).unwrap();
+    let read = |path| {
+        let (code, body) = http_request_loopback(handle.port, "GET", path, &[]).unwrap();
+        assert_eq!(code, 200);
+        body
+    };
+    let snapshot = || read("/api/snapshot");
+    let export = || read("/api/export.csv?status=cancelled&q=%C3%A9t%C3%A9");
+    let first = snapshot();
+    trestle::core::task_store::update_task_status(&ws, "T-1", "cancelled", None).unwrap();
+    assert_eq!(snapshot(), first);
+    assert_eq!(export().lines().count(), 1);
+
+    let (code, _) = http_request_loopback(
+        handle.port,
+        "POST",
+        "/api/refresh",
+        &[("X-WB-CSRF-Token", &handle.csrf_token)],
+    )
+    .unwrap();
+    assert_eq!(code, 200);
+    let current: Value = serde_json::from_str(&snapshot()).unwrap();
+    assert_eq!(current["tasks"][0]["status"], "cancelled");
+    let csv = export();
+    assert_eq!(csv.lines().count(), 2);
+    assert!(csv.contains("T-1") && csv.contains("ÉTÉ") && csv.contains("cancelled"));
+}

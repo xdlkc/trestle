@@ -2,6 +2,7 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{Shutdown, TcpListener, TcpStream};
+use std::os::fd::AsRawFd;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -17,7 +18,7 @@ use crate::core::io_utils::{atomic_write_json, ensure_within_workspace, now_iso}
 use crate::core::models::ACTIVE_STATUSES;
 use crate::core::task_store::load_task;
 
-use super::collector::{MAX_SINGLE_FILE_BYTES, collect_snapshot, load_existing_snapshot};
+use super::collector::{MAX_SINGLE_FILE_BYTES, collect_snapshot};
 use super::redaction::redact_text;
 
 const INDEX_HTML: &str = include_str!("../static/index.html");
@@ -27,13 +28,35 @@ const STYLES_CSS: &str = include_str!("../static/styles.css");
 const MAX_HEADER_BYTES: usize = 64 * 1024;
 const MAX_BODY_BYTES: usize = 1024 * 1024;
 
+// Publish the wire representation and the CSV source together. Each request
+// borrows one immutable generation, even if a refresh finishes during export.
+struct Snapshot {
+    json: Arc<Vec<u8>>,
+    tasks: Arc<Vec<Value>>,
+}
+
+impl Snapshot {
+    fn new(mut value: Value) -> Self {
+        let json = serde_json::to_vec(&value).expect("existing JSON value is serializable");
+        let tasks = value
+            .get_mut("tasks")
+            .and_then(Value::as_array_mut)
+            .map(std::mem::take)
+            .unwrap_or_default();
+        Self {
+            json: Arc::new(json),
+            tasks: Arc::new(tasks),
+        }
+    }
+}
+
 #[derive(Clone)]
 struct ServerState {
     ws_root: PathBuf,
     port: u16,
     instance_id: String,
     csrf_token: String,
-    snapshot: Arc<Mutex<Value>>,
+    snapshot: Arc<Mutex<Snapshot>>,
     refresh_lock: Arc<Mutex<()>>,
     shutdown: Arc<AtomicBool>,
 }
@@ -138,12 +161,15 @@ pub fn start_dashboard_background(ws_root: &Path, port: u16) -> Result<Dashboard
         .set_nonblocking(true)
         .map_err(|e| WbError::dashboard(format!("设置监听器非阻塞失败: {e}")))?;
 
-    let snap_res = collect_snapshot(&ws_canon)?;
+    let mut snap_res = collect_snapshot(&ws_canon)?;
     let initial_snap = snap_res
-        .get("snapshot")
-        .cloned()
-        .or_else(|| load_existing_snapshot(&ws_canon))
-        .unwrap_or_else(|| json!({}));
+        .get_mut("snapshot")
+        .filter(|v| v.is_object())
+        .map(Value::take)
+        .ok_or_else(|| {
+            let reason = snap_res["aborted_reason"].as_str().unwrap_or("采集失败");
+            WbError::dashboard(format!("暂无可用快照，请重试。{reason}"))
+        })?;
 
     let instance_id = random_hex_token();
     let csrf_token = random_hex_token();
@@ -155,7 +181,7 @@ pub fn start_dashboard_background(ws_root: &Path, port: u16) -> Result<Dashboard
         port: actual_port,
         instance_id: instance_id.clone(),
         csrf_token: csrf_token.clone(),
-        snapshot: Arc::new(Mutex::new(initial_snap)),
+        snapshot: Arc::new(Mutex::new(Snapshot::new(initial_snap))),
         refresh_lock: Arc::new(Mutex::new(())),
         shutdown: shutdown.clone(),
     };
@@ -210,7 +236,18 @@ fn accept_loop(listener: TcpListener, state: ServerState) {
                 thread::spawn(move || handle_connection(stream, &st));
             }
             Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                thread::sleep(Duration::from_millis(25));
+                // Wake immediately for a new request, or periodically to observe stop().
+                let mut fd = libc::pollfd {
+                    fd: listener.as_raw_fd(),
+                    events: libc::POLLIN,
+                    revents: 0,
+                };
+                // SAFETY: fd is one writable pollfd and the listener outlives poll.
+                if unsafe { libc::poll(&mut fd, 1, 50) } < 0
+                    && std::io::Error::last_os_error().kind() != std::io::ErrorKind::Interrupted
+                {
+                    thread::sleep(Duration::from_millis(50));
+                }
             }
             Err(_) => {
                 thread::sleep(Duration::from_millis(50));
@@ -229,27 +266,40 @@ struct HttpResponse {
     status: u16,
     reason: &'static str,
     content_type: &'static str,
-    body: Vec<u8>,
+    body: Arc<Vec<u8>>,
     extra_headers: Vec<(&'static str, String)>,
 }
 
 impl HttpResponse {
     fn json(status: u16, reason: &'static str, val: &Value) -> Self {
-        Self {
+        Self::bytes(
             status,
             reason,
-            content_type: "application/json; charset=utf-8",
-            body: serde_json::to_vec(val).unwrap_or_else(|_| b"{}".to_vec()),
-            extra_headers: Vec::new(),
-        }
+            "application/json; charset=utf-8",
+            Arc::new(serde_json::to_vec(val).unwrap_or_else(|_| b"{}".to_vec())),
+        )
     }
 
     fn text(status: u16, reason: &'static str, content_type: &'static str, body: &str) -> Self {
+        Self::bytes(
+            status,
+            reason,
+            content_type,
+            Arc::new(body.as_bytes().to_vec()),
+        )
+    }
+
+    fn bytes(
+        status: u16,
+        reason: &'static str,
+        content_type: &'static str,
+        body: Arc<Vec<u8>>,
+    ) -> Self {
         Self {
             status,
             reason,
             content_type,
-            body: body.as_bytes().to_vec(),
+            body,
             extra_headers: Vec::new(),
         }
     }
@@ -548,12 +598,7 @@ fn handle_api_doc(state: &ServerState, params: &BTreeMap<String, String>) -> Htt
 }
 
 fn handle_export_csv(state: &ServerState, params: &BTreeMap<String, String>) -> HttpResponse {
-    let snap = state.snapshot.lock().unwrap().clone();
-    let tasks = snap
-        .get("tasks")
-        .and_then(|v| v.as_array())
-        .cloned()
-        .unwrap_or_default();
+    let tasks = state.snapshot.lock().unwrap().tasks.clone();
 
     let f_status = params.get("status").map(String::as_str).unwrap_or("");
     let f_category = params.get("category").map(String::as_str).unwrap_or("");
@@ -572,11 +617,11 @@ fn handle_export_csv(state: &ServerState, params: &BTreeMap<String, String>) -> 
     );
     let f_q = params
         .get("q")
-        .map(|s| s.trim().to_ascii_lowercase())
+        .map(|s| s.trim().to_lowercase())
         .unwrap_or_default();
 
-    let mut rows = vec!["id,title,status,priority,category,owner,stale_days,updated_at".to_string()];
-    for t in tasks {
+    let mut csv = String::from("id,title,status,priority,category,owner,stale_days,updated_at");
+    for t in tasks.iter() {
         let tid = t.get("id").and_then(|v| v.as_str()).unwrap_or("");
         let title = t.get("title").and_then(|v| v.as_str()).unwrap_or("");
         let status = t.get("status").and_then(|v| v.as_str()).unwrap_or("");
@@ -625,7 +670,7 @@ fn handle_export_csv(state: &ServerState, params: &BTreeMap<String, String>) -> 
                         .join(" ")
                 })
                 .unwrap_or_default();
-            let hay = format!("{tid} {title} {owner} {goal} {comps}").to_ascii_lowercase();
+            let hay = format!("{tid} {title} {owner} {goal} {comps}").to_lowercase();
             if !hay.contains(&f_q) {
                 continue;
             }
@@ -641,10 +686,16 @@ fn handle_export_csv(state: &ServerState, params: &BTreeMap<String, String>) -> 
             csv_safe_cell(&stale_days.to_string()),
             csv_safe_cell(updated_at),
         ];
-        rows.push(cols.join(","));
+        csv.push_str("\r\n");
+        csv.push_str(&cols.join(","));
     }
 
-    let mut resp = HttpResponse::text(200, "OK", "text/csv; charset=utf-8", &rows.join("\r\n"));
+    let mut resp = HttpResponse::bytes(
+        200,
+        "OK",
+        "text/csv; charset=utf-8",
+        Arc::new(csv.into_bytes()),
+    );
     resp.extra_headers.push((
         "Content-Disposition",
         "attachment; filename=\"workbench-tasks.csv\"".to_string(),
@@ -718,8 +769,8 @@ fn handle_connection(mut stream: TcpStream, state: &ServerState) {
             }),
         ),
         ("GET", "/api/snapshot") => {
-            let snap = state.snapshot.lock().unwrap().clone();
-            HttpResponse::json(200, "OK", &snap)
+            let body = state.snapshot.lock().unwrap().json.clone();
+            HttpResponse::bytes(200, "OK", "application/json; charset=utf-8", body)
         }
         ("GET", "/api/doc") => handle_api_doc(state, &params),
         ("GET", "/api/export.csv") => handle_export_csv(state, &params),
@@ -729,11 +780,10 @@ fn handle_connection(mut stream: TcpStream, state: &ServerState) {
             } else {
                 let _guard = state.refresh_lock.lock().unwrap();
                 match collect_snapshot(&state.ws_root) {
-                    Ok(res) => {
-                        if res.get("updated").and_then(|v| v.as_bool()) == Some(true) {
-                            if let Some(new_snap) = res.get("snapshot") {
-                                *state.snapshot.lock().unwrap() = new_snap.clone();
-                            }
+                    Ok(mut res) => {
+                        if res["updated"] == true {
+                            let next = Snapshot::new(res["snapshot"].take());
+                            *state.snapshot.lock().unwrap() = next;
                         }
                         HttpResponse::json(
                             200,
